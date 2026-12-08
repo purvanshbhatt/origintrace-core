@@ -14,7 +14,7 @@ import warnings
 from collections import Counter
 from typing import Dict, Any, List, Optional, Sequence, Set
 
-from extractors.ioc import BASE64_RE, find_iocs
+from extractors.ioc import BASE64_RE, URL_RE, find_iocs
 
 logger = logging.getLogger("origintrace.script_extractor")
 
@@ -102,6 +102,21 @@ SUSPICIOUS_BATCH = [
     re.compile(r'\bregsvr32\b', re.IGNORECASE),
     re.compile(r'\bwmic\b', re.IGNORECASE),
     re.compile(r'\bnet\s+user\b', re.IGNORECASE),
+]
+
+# Checked in every language, including ones with no pattern set of their own
+# (PHP, Perl, JSP). The heuristic rules only see the first MAX_RAW_SOURCE_CHARS
+# of the source, so anything they must find past a licence header is listed here.
+SUSPICIOUS_GENERIC = [
+    re.compile(r'(?<!#!)(?<!#! )/bin/(?:ba|da|z)?sh\b(?:\s+-[ic]\b)?'),   # not the shebang
+    re.compile(r'\bsocket\s*\(\s*\w+\s*,\s*(?:PF|AF)_INET\b'),
+    re.compile(r'\bfsockopen\s*\('),
+    re.compile(r'\bIO::Socket::INET\b'),
+    re.compile(r'\bNet\.Sockets\.(?:TcpClient|TcpListener|UdpClient|Socket)\b', re.IGNORECASE),
+    re.compile(r'\b(?:shell_exec|passthru|proc_open|popen|system)\s*\('),
+    re.compile(r'\$_(?:GET|POST|REQUEST|COOKIE)\b'),
+    re.compile(r'\bRuntime\.getRuntime\(\)\.exec\b'),
+    re.compile(r'\brequest\.getParameter\b'),
 ]
 
 PATTERNS_BY_LANGUAGE: Dict[str, Sequence[re.Pattern]] = {
@@ -258,7 +273,7 @@ class ScriptExtractor:
 
         # ── Suspicious call detection ──
         calls: List[str] = []
-        for pattern in PATTERNS_BY_LANGUAGE.get(language, ALL_PATTERNS):
+        for pattern in [*PATTERNS_BY_LANGUAGE.get(language, ALL_PATTERNS), *SUSPICIOUS_GENERIC]:
             for match in pattern.finditer(source):
                 call_str = " ".join(match.group(0).split())[:MAX_CALL_CHARS]
                 if call_str:
@@ -275,9 +290,12 @@ class ScriptExtractor:
 
         # ── Encoded blob detection ──
         seen_blobs = set()
+        url_spans = [m.span() for m in URL_RE.finditer(source)]
         for match in BASE64_RE.finditer(source):
             blob = match.group(0)
-            if blob in seen_blobs:
+            # A long URL path is base64 alphabet too, but it is not a payload.
+            in_url = any(start <= match.start() < end for start, end in url_spans)
+            if blob in seen_blobs or in_url:
                 continue
             seen_blobs.add(blob)
             result["encoded_blobs"].append(blob[:MAX_BLOB_CHARS])

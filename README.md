@@ -27,14 +27,20 @@ To prevent brand confusion, it is critical to understand the distinction between
 
 ## Running Locally
 
-**Backend** (FastAPI, Python 3.11 to match the Docker image):
+**Linux / macOS, one command** (creates a Python 3.11 env in `~/.venvs/origintrace-core`, installs what is missing, starts the API on `:8080` and the UI on `:5173`):
+
+```bash
+./run.sh
+```
+
+Or by hand. **Backend** (FastAPI, Python 3.11 to match the Docker image):
 
 ```bash
 pip install -r requirements.txt
 uvicorn main:app --port 8080
 ```
 
-The heavy tools are optional. Without radare2, angr, libmagic or FAISS the pipeline still runs and degrades to pure-Python analysis; `GET /health` lists what is available. A light install is enough for development:
+The heavy tools are optional. Without radare2, angr, libmagic or FAISS the pipeline still runs and degrades to pure-Python analysis; with radare2 but no r2ghidra plugin, functions are decompiled with radare2's built-in `pdc`. `GET /health` lists what is available. A light install is enough for development:
 
 ```bash
 pip install fastapi==0.111.0 "uvicorn[standard]==0.30.1" pydantic==2.8.2 python-multipart==0.0.9 pefile==2023.2.7 pyelftools==0.31 oletools==0.60.2

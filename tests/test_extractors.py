@@ -14,6 +14,7 @@ from extractors.extractor import MasterBinaryExtractor, detect_file_type, get_ca
 from extractors.ioc import find_iocs, iter_printable_strings
 from extractors.macro_extractor import MacroExtractor, scan_macro_source
 from extractors.provenance import LexicalProvenanceEngine
+from extractors.r2util import decompile
 from extractors.script_extractor import ScriptExtractor
 from extractors.symbolic_resolver import run_with_hard_timeout
 from models import ExtractionResult
@@ -151,6 +152,47 @@ def test_duplicate_long_blobs_are_reported_once(write_sample) -> None:
     path = write_sample("blob.py", f'a = "{blob}"\nb = "{blob}"\n')
     result = ScriptExtractor().extract(str(path), "blob.py")
     assert len(result["encoded_blobs"]) == 1
+
+
+def test_url_paths_are_not_encoded_blobs(write_sample) -> None:
+    source = "# see https://github.com/example/project/blob/master/docs/a/very/long/path/to/readme\n"
+    path = write_sample("note.ps1", source)
+    assert ScriptExtractor().extract(str(path), "note.ps1")["encoded_blobs"] == []
+
+
+def test_generic_patterns_reach_past_the_source_excerpt(write_sample) -> None:
+    # Real web shells open with a licence header longer than the excerpt the rules see.
+    source = "<?php\n" + "// licence text\n" * 400 + "$sock = fsockopen($ip, $port);\nsystem($_REQUEST['c']);\n"
+    path = write_sample("shell.php", source)
+    result = ScriptExtractor().extract(str(path), "shell.php")
+
+    assert "fsockopen(" not in result["raw_source"]
+    assert {"fsockopen(", "system(", "$_REQUEST"} <= set(result["suspicious_calls"])
+
+
+def test_shebang_is_not_a_shell_invocation(write_sample) -> None:
+    path = write_sample("hello.sh", "#!/bin/sh\necho hello\n")
+    assert ScriptExtractor().extract(str(path), "hello.sh")["suspicious_calls"] == []
+
+
+def test_iocs_skip_oids_versions_and_junk_paths() -> None:
+    text = "2.5.29.17 6.0.0.0 W:\\S 185.220.101.7 C:\\Users\\Public\\x.dll"
+    assert find_iocs(text) == ["185.220.101.7", "C:\\Users\\Public\\x.dll"]
+
+
+def test_decompile_falls_back_to_pdc_without_r2ghidra() -> None:
+    class FakeR2:
+        def __init__(self, ghidra: dict) -> None:
+            self.ghidra = ghidra
+
+        def cmdj(self, _command: str) -> dict:
+            return self.ghidra
+
+        def cmd(self, _command: str) -> str:
+            return "int main () { }\n"
+
+    assert decompile(FakeR2({})) == "int main () { }"
+    assert decompile(FakeR2({"code": "void ghidra(void) {}"})) == "void ghidra(void) {}"
 
 
 def test_python_mentions_in_text_are_not_calls(write_sample) -> None:
@@ -363,7 +405,7 @@ def test_extract_all_unknown_binary_reports_a_warning(write_sample) -> None:
 
 def test_capabilities_report_booleans() -> None:
     caps = get_capabilities()
-    assert {"radare2", "pefile", "pyelftools", "oletools", "libmagic", "angr"} <= set(caps)
+    assert {"radare2", "r2ghidra", "pefile", "pyelftools", "oletools", "libmagic", "angr"} <= set(caps)
     assert all(isinstance(v, bool) for v in caps.values())
 
 

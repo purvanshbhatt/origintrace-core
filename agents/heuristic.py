@@ -51,7 +51,7 @@ _AUTOEXEC_RE = re.compile(
     r"\b(?:AutoOpen|Auto_Open|AutoExec|AutoClose|Document_Open|Document_Close|Workbook_Open)\b", re.IGNORECASE
 )
 _NETWORK_API_RE = re.compile(
-    r"requests\.|urllib|http\.client|\bfetch\s*\(|XMLHttpRequest|axios|InternetOpen|WinHttp|HttpSendRequest"
+    r"requests\.(?:get|post|put|patch|delete|request|Session)\b|urllib|http\.client|\bfetch\s*\(|XMLHttpRequest|axios|InternetOpen|WinHttp|HttpSendRequest"
     r"|\bcurl\b|\bwget\b|WebClient|Invoke-WebRequest|Invoke-RestMethod|URLDownloadToFile|\bhttps?\.request\b",
     re.IGNORECASE,
 )
@@ -365,6 +365,10 @@ RULES: Tuple[Rule, ...] = (
     Rule("T1543.002", "Systemd Service", "Persistence", 15, _p(r"systemctl\s+enable", r"/etc/systemd/system")),
     Rule("T1546.004", "Unix Shell Configuration Modification", "Persistence", 15, _p(
         r">>\s*\S*\.(?:bashrc|bash_profile|profile|zshrc)\b")),
+    Rule("T1505.003", "Server Software Component: Web Shell", "Persistence", 30, _p(
+        r"\$_(?:GET|POST|REQUEST|COOKIE)\b|\brequest\.getParameter\b",
+        r"\b(?:shell_exec|passthru|proc_open|popen|system)\s*\(|\bRuntime\.getRuntime\(\)\.exec\b"),
+         min_matches=2),
     # ── Defense Evasion ──
     Rule("T1055", "Process Injection", "Defense Evasion", 30, _p(
         r"VirtualAllocEx", r"WriteProcessMemory", r"CreateRemoteThread", r"NtCreateThreadEx",
@@ -405,8 +409,9 @@ RULES: Tuple[Rule, ...] = (
     Rule("T1071.001", "Application Layer Protocol: Web Protocols", "Command and Control", 10, predicate=_web_c2),
     Rule("T1095", "Non-Application Layer Protocol", "Command and Control", 20, _p(
         r"/dev/(?:tcp|udp)/", r"\bsocket\.socket\s*\(", r"\bnc(?:at)?\s+(?:-\w+\s+)*-e\b",
-        r"ws2_32\.dll:(?:connect|socket|WSASocket[AW]?)\b", r"\bnet\.(?:connect|createConnection)\s*\(",
-        r"\bnew\s+net\.Socket\b")),
+        r"(?:ws2_32|wsock32)\.dll:(?:connect|socket|WSASocket[AW]?)\b",
+        r"\bnet\.(?:connect|createConnection)\s*\(", r"\bnew\s+net\.Socket\b", r"\bfsockopen\s*\(",
+        r"\bIO::Socket::INET\b", r"\bsocket\s*\(\s*\w+\s*,\s*(?:PF|AF)_INET\b", r"\bNet\.Sockets\.(?:TcpClient|TcpListener|UdpClient|Socket)\b")),
     # ── Exfiltration ──
     Rule("T1041", "Exfiltration Over C2 Channel", "Exfiltration", 15, _p(
         r"requests\.post\s*\(", r"\bcurl\b[^\n|]*\s(?:-d|--data(?:-binary)?|-F|-T)\s",

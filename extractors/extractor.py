@@ -29,8 +29,8 @@ from typing import Dict, Any, List, Optional
 
 from extractors.archive_extractor import ArchiveExtractor
 from extractors.elf_extractor import ELFExtractor
-from extractors.ioc import is_ioc, scan_file_for_iocs
-from extractors.r2util import current_seek, open_r2, r2_available
+from extractors.ioc import scan_file_for_iocs
+from extractors.r2util import current_seek, decompile, open_r2, r2_available, r2ghidra_available
 from extractors.script_extractor import ScriptExtractor
 from extractors.macro_extractor import MacroExtractor
 
@@ -239,6 +239,7 @@ def get_capabilities() -> Dict[str, bool]:
     """Report which optional analysis tooling this process can use."""
     return {
         "radare2": r2_available(),
+        "r2ghidra": r2ghidra_available(),
         "pefile": _module_available("pefile"),
         "pyelftools": _module_available("elftools"),
         "oletools": _module_available("oletools"),
@@ -412,6 +413,7 @@ class MasterBinaryExtractor:
         # ── pefile: Shallow PE Parsing ──
         try:
             import pefile
+            from pefile import ordlookup
 
             pe = pefile.PE(file_path)
             try:
@@ -423,8 +425,12 @@ class MasterBinaryExtractor:
                         for imp in entry.imports:
                             if imp.name:
                                 func = imp.name.decode("utf-8", errors="ignore")
-                                import_str = f"{dll_name}:{func}"
-                                features["imports"].append(import_str)
+                            else:
+                                # Imported by ordinal (WSOCK32, OLEAUT32): pefile
+                                # knows the names, else it yields "ord<N>".
+                                func = ordlookup.ordLookup(dll_name.lower().encode(), imp.ordinal,
+                                                           make_name=True).decode("utf-8", errors="ignore")
+                            features["imports"].append(f"{dll_name}:{func}")
 
                 for section in pe.sections:
                     sec_name = section.Name.decode("utf-8", errors="ignore").rstrip("\x00")
@@ -442,23 +448,28 @@ class MasterBinaryExtractor:
         except Exception as e:
             logger.warning(f"[PEExtractor] r2pipe failed: {e}")
 
-        # ── Fallback: pure-Python string scan when r2 gave us nothing ──
-        if not features["high_value_strings"]:
-            try:
-                features["high_value_strings"] = scan_file_for_iocs(file_path)
-            except OSError as e:
-                logger.warning(f"[PEExtractor] string scan failed: {e}")
+        # ── Indicators: same pure-Python scan with or without radare2 ──
+        try:
+            features["high_value_strings"] = scan_file_for_iocs(file_path)
+        except OSError as e:
+            logger.warning(f"[PEExtractor] string scan failed: {e}")
 
         # ── Concolic Execution ──
         if concolic and concolic_targets:
             try:
                 resolve_fn = _get_resolve_with_timeout()
+                with open(file_path, "rb") as f:
+                    raw = f.read()
                 for target in concolic_targets[:MAX_CONCOLIC_TARGETS]:
                     resolved = resolve_fn(
                         binary_path=file_path,
                         start_addr=target["start_addr"],
                         timeout=CONCOLIC_TIMEOUT_SECONDS
                     )
+                    # Emulated memory also holds the binary's plain strings; only
+                    # values absent from the file on disk were actually decoded.
+                    resolved = [v for v in resolved or []
+                                if v.encode("utf-8", "ignore") not in raw and v.encode("utf-16-le") not in raw]
                     if resolved:
                         idx = target["func_index"]
                         features["functions"][idx]["symbolic_resolved_strings"] = resolved
@@ -473,7 +484,7 @@ class MasterBinaryExtractor:
 
     def _extract_pe_with_r2(self, file_path: str, features: Dict[str, Any],
                             concolic_targets: List[Dict[str, Any]]) -> None:
-        """Populate strings and decompiled functions via radare2 + r2ghidra."""
+        """Populate decompiled functions via radare2 (r2ghidra, else `pdc`)."""
         r2 = open_r2(file_path)
         if r2 is None:
             return
@@ -483,15 +494,8 @@ class MasterBinaryExtractor:
             if info and info.get("bintype", "any") == "any":
                 return
 
-            r2.cmd("aa")
-
-            # IOC string filtering
-            strings_json = r2.cmdj("izj")
-            if strings_json:
-                for s in strings_json:
-                    string_val = s.get("string", "")
-                    if is_ioc(string_val):
-                        features["high_value_strings"].append(string_val)
+            # `aaa` is needed for the cross-references to imports used below.
+            r2.cmd("aaa")
 
             # Decompile entry point
             r2.cmd("s entry0")
@@ -505,9 +509,8 @@ class MasterBinaryExtractor:
                     imp_name = imp.get("name", "")
                     if not any(sus_api.lower() in imp_name.lower() for sus_api in SUSPICIOUS_APIS):
                         continue
-                    xrefs = r2.cmdj(f"axtj sym.imp.{imp_name}")
-                    if not xrefs:
-                        xrefs = r2.cmdj(f"axtj {imp_name}")
+                    # The import's flag name varies by r2 version; its address does not.
+                    xrefs = r2.cmdj(f"axtj @ {imp['plt']}") if imp.get("plt") else None
                     for xref in (xrefs or [])[:MAX_XREFS_PER_API]:
                         if len(features["functions"]) >= MAX_DECOMPILED_FUNCTIONS:
                             return
@@ -529,16 +532,10 @@ class MasterBinaryExtractor:
     def _decompile_at_seek(r2: Any, name: str, addr: int, features: Dict[str, Any],
                            concolic_targets: List[Dict[str, Any]],
                            calls_api: Optional[str] = None) -> None:
-        """Decompile the function at radare2's current seek via r2ghidra."""
-        try:
-            decomp = r2.cmdj("pdgj")
-        except Exception as e:
-            logger.debug(f"[PEExtractor] decompilation of {name} failed: {e}")
+        """Decompile the function at radare2's current seek."""
+        code = decompile(r2)
+        if not code:
             return
-        if not (decomp and isinstance(decomp, dict) and "code" in decomp):
-            return
-
-        code = decomp["code"]
         if len(code) > MAX_DECOMPILED_CHARS:
             code = code[:MAX_DECOMPILED_CHARS] + "\n// [TRUNCATED]"
 
